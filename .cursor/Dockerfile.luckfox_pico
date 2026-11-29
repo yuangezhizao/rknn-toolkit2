@@ -1,0 +1,136 @@
+# RKNN-Toolkit2 — Cloud Agent 环境镜像（官方镜像方案 / 备选；environment.json 默认引用自建 Dockerfile）
+#
+# 目标：把开发环境「代码化」，不依赖任何人的个人快照（Personal snapshot）；提供一个基于 Luckfox 官方镜像的备选环境。启用方式：把 .cursor/environment.json 的 build.dockerfile 从 "Dockerfile" 改为 "Dockerfile.luckfox_pico" 即可。
+#
+# 说明：
+# - Cloud Agent 本身就运行在「一个容器」里；本 Dockerfile 只是「声明这个容器长什么样」，并非 docker-in-docker。本仓安装 Tailscale，Agent Run 使用 kernel 模式（luckfox_pico_lvgl_example 仓 docs/superpowers/specs/2026-10-06-lvgl-example-cloudagent-align-luckfox-pico-design.md §3.2；理由见 luckfox-pico 08-30 spec §2.1）；Cursor 官方 userspace 路径只作回退。
+# - 基于 Luckfox 官方镜像 luckfoxtech/luckfox_pico:1.0（Ubuntu 22.04）：官方《Docker 环境下编译镜像》即用此镜像，已内置 SDK 编译所需 apt 依赖（cmake / gcc-g++ multilib / bison / flex / device-tree-compiler / python3 等）并已含 git。
+# - ⚠️ 本仓是 airockchip/rknn-toolkit2 的 fork（dev 固定于 v1.6.0），不是 SDK：FROM 自带的 Python 3.10 能装 cp310 的 whl，但其 requirements 固定 tensorflow 2.8.0；本文件与 .cursor/Dockerfile 一样用 uv 另装 Python 3.11，两份镜像的 toolkit 层逐字相同、依赖一致（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md §2.10、Q9）。本备选镜像相对自建 ubuntu:24.04 并无实质收益，按作者要求与另外三个仓一样保留，作为可切换选项（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md Q8）。
+# - 不要 COPY 项目源码：Cursor 会自行 checkout 正确的 commit 到工作区。
+# - FROM 同时锁定 tag 与 digest：tag（1.0）便于人读，digest 保证镜像内容字节级不可变（同一 tag 可被重推、digest 不会）。获取/更新 digest：docker buildx imagetools inspect luckfoxtech/luckfox_pico:1.0（Docker Hub 该仓库目前仅 1.0 一个 tag、2023-11-11 后未更新）。
+FROM luckfoxtech/luckfox_pico:1.0@sha256:915d44588085826cbeda4b969dbbe7d5e54bf779ba36cda3c5072ee9533e0417
+
+# DEBIAN_FRONTEND=noninteractive：无人值守安装，避免 tzdata/keyboard 交互卡住构建。仅构建期需要，用 ARG（不持久化到运行期）。
+ARG DEBIAN_FRONTEND=noninteractive
+# 刻意不设 ENV TZ（与自建 Dockerfile 的差异点、非遗漏）：官方镜像已把时区写进镜像本身（实测 tzdata 2023c 已装、/etc/localtime 与 /etc/timezone 均为 Asia/Hong_Kong），本就是 UTC+8，无需再用环境变量纠偏。自建版走的是另一条路：裸 ubuntu:24.04 连 tzdata 都没有（无 /etc/localtime），apt 把 tzdata 作为依赖拉进来后默认落到 Etc/UTC，故需靠 ENV TZ 在运行期指定。
+
+# ┌─ 平台会「自动安装」的包 ───────────────────────────────────────────────────
+# │ Cursor 在 Environment Build 阶段按容器内 /usr/local/share/vnc-desktop.Aptfile，
+# │ 以 `apt-get install --no-install-recommends` 安装下列包；Agent Run 时 desktop-init.sh 只负责启动桌面。
+# │ 2026-11-27 在 luckfox_pico_lvgl_example 仓的 Cloud Agent（自建 Ubuntu 24.04 镜像）复核：sha256=819987b7…，58 个包名与下列清单一致；本备选镜像未重新构建。
+# │   VNC     : tigervnc-standalone-server tigervnc-common tigervnc-tools
+# │   XFCE    : xfce4 xfce4-terminal xfce4-settings thunar
+# │   X11     : x11-utils x11-xserver-utils xdg-utils xdotool xclip procps
+# │   D-Bus   : dbus-x11 at-spi2-core
+# │   应用    : mousepad seahorse sudo ffmpeg
+# │   主题    : adwaita-icon-theme gnome-themes-extra gnome-keyring plank sassc libglib2.0-dev-bin libxml2-utils dconf-cli xz-utils
+# │   locale  : locales
+# │   字体    : xfonts-base xfonts-terminus fonts-noto fonts-wqy-microhei fonts-droid-fallback fonts-noto-color-emoji fonts-liberation fonts-croscore fonts-cantarell fonts-jetbrains-mono
+# │   桌面库  : libx11-dev libxkbfile-dev libsecret-1-dev libgbm-dev libnotify4 libnss3 libxss1
+# │   Mesa    : libgl1-mesa-dri libglx-mesa0 libgl1（Aptfile 原文单列「Mesa software rendering for WebGL」，分组同原文）
+# │ 本仓注释掉了 libsdl2-dev，Mesa 三包与 libgbm-dev 由平台在 Agent Run 前按 Aptfile 安装；本仓没有桌面 GUI。Aptfile 虽含 libgl1，docker build 与 CI 中没有平台这一步，toolkit 需要的 libgl1 仍由下方「toolkit 运行库」组安装。
+# │   Python  : python3-minimal python3-numpy
+# │   资产依赖: bash ca-certificates coreutils curl findutils gzip tar
+# │   浏览器  : google-chrome-stable（单独脚本 install-google-chrome 安装）
+# │ 平台 Build 步骤还会配置 git 身份与 SSH 提交签名（含 git-cleanup 子步骤）、把 gh 软链到 /usr/local/bin/gh、创建 /opt/cursor/artifacts；
+# │ Agent Run 启动时 artifacts 被替换为指向 /cursor/stores/self/artifacts 的链接。
+# │ ⚠️ 本仓没有 GUI，也不用桌面 computer use，但平台仍会装上述包。该清单只作 Cloud Agent 环境记录，不作为本文件 apt 取舍依据。
+# └──────────────────────────────────────────────────────────────────────────────
+
+# apt 取舍只看当前 FROM digest 的 dpkg：不在 FROM 则显式安装，已在 FROM 则不写。该官方镜像没有公布与 digest 绑定的包清单。2026-11-27 对该 digest 执行 docker run --rm --entrypoint dpkg-query luckfoxtech/luckfox_pico:1.0@sha256:915d44588085826cbeda4b969dbbe7d5e54bf779ba36cda3c5072ee9533e0417 -W（amd64，366 个包）：git / cmake / ca-certificates / pkg-config / vim / file / rsync / unzip / wget / xz-utils / openssh-client / openssl 与 gcc / g++ / make 已在 FROM，不写；下列包不在。
+# 下方 apt 包分组与 luckfox_pico_rknn_example、luckfox_pico_rkmpi_example、luckfox_pico_lvgl_example 仓的同名文件相同（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md Q8）：先构建依赖（基础工具、平台引导、ARM 交叉工具链、构建系统，本仓暂不安装、以注释保留的 native 验证、32 位运行、preview 工具三组，以及文档检查），再本仓新增的 toolkit 运行库，最后 A / B / C 类；每组前一行组名注释，组内按字母序。被注释的包行由引入相应用途的 PR 取消注释。
+# - 基础工具    : sudo（容器内提权）。git 已在 FROM，本文件末尾的 git config 即依赖它；ca-certificates 已在 FROM，供运行期 https（git clone / curl / gh）。
+# - 平台引导    : curl —— Cursor 安装 exec-daemon 时用它从 S3 拉取 tar.gz，且该步早于平台按 Aptfile 补装 curl；本官方镜像（Ubuntu 22.04.3）实测不含 curl，不补装则环境启动会以 `curl: command not found` / exit 127 失败。curl 还被下一层拉 Tailscale 密钥使用。
+# - ARM 交叉工具链: gcc-arm-linux-gnueabihf、g++-arm-linux-gnueabihf（glibc；官方镜像未预装、必补；供下一个 PR 交叉编译 rknpu2/ 的示例，docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md Q3、Q8）。
+# - 构建系统    : build-essential（实测元包未装，但其依赖中只差 dpkg-dev —— gcc/g++/make/libc6-dev/binutils 本就齐全；装元包只为补齐这一项并与自建版口径一致）。cmake 已在 FROM（3.22.1）。
+# - native 验证 : 本仓暂不安装。lvgl 仓用于 native 渲染验证（libcjson-dev、libdrm-dev、libsdl2-dev、pkg-config）；本仓没有 native 构建。
+# - 32 位运行 : 本仓暂不安装 qemu-user。rknpu2/ 示例的产物要打开板上 NPU，qemu 至多做加载冒烟；x86 上的推理用 toolkit 的模拟器即可（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md §2.6）。由引入该冒烟的 PR 评估并取消注释。
+# - preview 工具: 本仓暂不安装 imagemagick、xdotool、xvfb。lvgl 仓用于 GUI 截图、取色与点击；本仓没有桌面 GUI。xdotool 在 Cloud Agent 中仍由平台 Aptfile 安装。
+# - 文档检查  : python3-markdown-it（spec 与 plan 的检查脚本 check-headings.py 依赖 markdown-it-py，见 docs/superpowers/AGENTS.md）。不在 FROM，FROM 已有 python3 3.10，即系统 python3，与 toolkit 的 3.11 互不影响；jammy 中为 1.1.0，依赖 python3-attr 一并装上，检查结果与 .cursor/Dockerfile 的 3.0.0 相同（luckfox_pico_rknn_example 仓 2026-11-27 实测）。
+# - toolkit 运行库: libgl1。toolkit 依赖的 opencv-python 要加载 libGL.so.1，FROM 没有；它要的 libgthread-2.0.so.0 由 FROM 已有的 libglib2.0-0 提供（2026-11-29 实测，spec §2.10）。
+# - A 类 iproute2 / jq：`ss` 与 JSON 摘要供 .cursor/start.sh 使用；FROM 没有。procps 已在 FROM，不重复。
+# - B 类 tcpdump / htop / neofetch：抓包与排查 CLI。vim/less/file 已在 FROM，不重复。neofetch 在 jammy universe；本 RUN 带 --no-install-recommends，避免拉上 neofetch 推荐的 chafa、w3m-img 等包。
+# - B 类 tree / iftop / iotop / screen / ncdu / traceroute / nmap / ngrep / conntrack / psmisc / fping / dmidecode：诊断 CLI。apt 写 conntrack（AlmaLinux 包名 conntrack-tools）；不写 conntrack-tools / conntrackd / iotop-c。nmap/ngrep/ncdu 等在 universe，与 neofetch 相同前提。
+# - C 类 通用 CLI：locales FROM 没有；其余通用 CLI（vim / file / rsync / unzip / wget / xz-utils / openssh-client / openssl）已在 FROM，不写。
+# - 公开 Dockerfile 层不安装 openssh-server：FROM 已有；活动镜像路径由 .cursor/install.sh 写入私有 Build 快照，本备选不在公开层再装一遍。
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      # 基础工具
+      sudo \
+      # 平台引导
+      curl \
+      # ARM 交叉工具链
+      g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf \
+      # 构建系统
+      build-essential \
+      # native 验证（本仓暂不安装，原因见上方说明）
+      # libcjson-dev libdrm-dev libsdl2-dev \
+      # 32 位运行（本仓暂不安装，原因见上方说明）
+      # qemu-user \
+      # preview 工具（本仓暂不安装，原因见上方说明）
+      # imagemagick xdotool xvfb \
+      # 文档检查
+      python3-markdown-it \
+      # toolkit 运行库
+      libgl1 \
+      # A 类：start.sh 依赖
+      iproute2 jq \
+      # B 类：诊断 CLI
+      conntrack dmidecode fping htop iftop iotop ncdu neofetch ngrep \
+      nmap psmisc screen tcpdump traceroute tree \
+      # C 类：通用 CLI（其余已在 FROM）
+      locales \
+    && rm -rf /var/lib/apt/lists/*
+
+# ┌─ RKNN-Toolkit2 1.6.0（spec docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md §3.3、§3.4）──────────────────────────
+# │ 为什么另装 Python：1.6.0 的 whl 只有 cp36–cp311，359 个 Cython 扩展与 librknnc 没有源码，torch 1.13.1 等依赖也没有 cp312，Ubuntu 24.04 的系统 Python 3.12 装不上（spec §2.3）；luckfox_pico:1.0 自带的 3.10 能装，但其 requirements 固定 tensorflow 2.8.0，为使两份镜像的依赖一致也另装 3.11（spec §2.10、Q9）。
+# │ uv 同时锁定 tag 与 index digest，与 FROM 同理（spec Q11 的追问）：uv 在本层以 root 执行，tag 若被替换为恶意镜像，构建出的镜像之后会拿到 Tailscale 与 SSH 的 Secrets。0.13.10 为 2026-11-24 发布的最新版；更新时 docker buildx imagetools inspect ghcr.io/astral-sh/uv:<版本> 取 index digest，两份 Dockerfile 一并改。Python 写 3.11 不锁，取最新补丁；需要锁定时换成补丁版本如 3.11.18（spec Q11）。
+# │ 路径（spec §3.4）：
+# │   /usr/local/bin/uv、uvx           uv 本体。
+# │   /opt/uv/python/                   uv 管理的 CPython 3.11（带 EXTERNALLY-MANAGED，不能直接 pip 安装，spec Q13）。
+# │   /usr/local/bin/python3.11         指向上一行的系统级解释器（UV_PYTHON_BIN_DIR；默认会写到 root 的 ~/.local/bin，spec Q11），不带 toolkit。
+# │   /opt/rknn-toolkit2/venv/          toolkit 与全部依赖，入口 bin/python；不进 PATH，系统 python3 不变（spec Q10）。
+# │ 以 root 安装、放在 USER ubuntu 之前，属主 root、对 ubuntu 只读，加包用 sudo -n（spec Q12）。UV_* 只写在本 RUN 中、不用 ENV：Agent 以 ubuntu 运行 uv 时仍用自己的 ~/.local。
+# │ 依赖只约束两项（spec Q7、§2.4.1），其余按 whl 的 Requires-Dist 从 PyPI 解析：
+# │   numpy<=1.26.4    onnxruntime 1.16.0、torch 1.13.1 按 NumPy 1.x 编译，NumPy 2 下 build() 段错误；写法同 Rockchip 自 2.2.0 起的 requirements。
+# │   setuptools<82    toolkit 在 RKNN() 中 import pkg_resources，setuptools 82.0.0 删除了它；uv 的 venv 不自带 setuptools。
+# │ torch 单独一步从 PyTorch 的 CPU 索引以 --no-deps 安装：+cpu 版不带 4 个 nvidia-* 包，venv 约 2.8 GB 而非 5.4 GB；之后 torch==1.13.1 视为已满足，PyTorch 索引不参与其余包的解析。
+# │ 两条 uv pip install 都加 --no-build：只装 wheel，不从 sdist 构建。本层以 root 运行，sdist 的构建后端会在安装时执行包自带的代码；--no-build 不固定版本，与「依赖不锁」不冲突（Codex Security Review，spec Q7）。2026-11-29 实测全部依赖都有 wheel，加与不加的安装结果相同；以后某个依赖只发布 sdist 时构建会报 has no usable wheels，届时把该包固定到有 wheel 的版本，或去掉 --no-build。
+# │ 要固定全部依赖时（作者需要时再加，spec Q7）：给两条 uv pip install 都加 --exclude-newer <RFC 3339 时刻>，如 2026-11-29T00:00:00Z，只考虑该时刻之前上传的文件；升级依赖时改这个时刻。
+# │ whl 取本 fork（yuangezhizao/rknn-toolkit2）固定提交 b25dadac（= v1.6.0）的 raw 地址并核对 SHA-256，不从构建上下文 COPY：environment.json 的上下文是仓库根目录，CI 的是 .cursor（spec §3.3）。
+# └──────────────────────────────────────────────────────────────────────────────
+COPY --from=ghcr.io/astral-sh/uv:0.13.10@sha256:a3ea1357342c1a4bf9a0c53a3deb1b55379aefa037338d8113d5771efa01774f /uv /uvx /usr/local/bin/
+RUN set -eu \
+    && export UV_PYTHON_INSTALL_DIR=/opt/uv/python UV_PYTHON_BIN_DIR=/usr/local/bin UV_NO_CACHE=1 \
+    && whl='rknn_toolkit2-1.6.0+81f21f4d-cp311-cp311-linux_x86_64.whl' \
+    && uv python install 3.11 \
+    && uv venv --python 3.11 /opt/rknn-toolkit2/venv \
+    && uv pip install --python /opt/rknn-toolkit2/venv --no-deps --no-build \
+       --index-url https://download.pytorch.org/whl/cpu 'torch==1.13.1+cpu' \
+    && curl -fsSL --retry 3 -o "/tmp/${whl}" \
+       "https://raw.githubusercontent.com/yuangezhizao/rknn-toolkit2/b25dadacc24b88eb7dfcaa47c9c525ecca89b319/rknn-toolkit2/packages/${whl}" \
+    && echo "f1542483bcb53e99e5bc91d58229b4576046cf3e213522763ad81ef5e202d3d6  /tmp/${whl}" | sha256sum -c - \
+    && uv pip install --python /opt/rknn-toolkit2/venv --no-build "/tmp/${whl}" 'numpy<=1.26.4' 'setuptools<82' \
+    && rm -f "/tmp/${whl}" \
+    && uv pip check --python /opt/rknn-toolkit2/venv
+
+# Tailscale 使用官方 Ubuntu 22.04 Jammy stable apt 仓库，不锁定版本；节点认证只在 Agent Run 的 start 阶段进行。本层与上方 apt RUN 一样带 --no-install-recommends。
+RUN install -d -m 0755 /usr/share/keyrings \
+    && curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/jammy.noarmor.gpg \
+       -o /usr/share/keyrings/tailscale-archive-keyring.gpg \
+    && curl -fsSL https://pkgs.tailscale.com/stable/ubuntu/jammy.tailscale-keyring.list \
+       -o /etc/apt/sources.list.d/tailscale.list \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends tailscale \
+    && rm -rf /var/lib/apt/lists/*
+
+# Cursor 平台在运行时提供 ubuntu 用户；为 OpenSSH 登录后的提权固化免密 sudo，不在此镜像层安装 openssh-server。
+RUN printf '%s\n' 'ubuntu ALL=(ALL) NOPASSWD:ALL' > /etc/sudoers.d/ubuntu \
+    && chmod 0440 /etc/sudoers.d/ubuntu \
+    && visudo -cf /etc/sudoers.d/ubuntu
+
+# 允许对检出的工作区执行 git（避免 "detected dubious ownership" 报错）。
+RUN git config --system --add safe.directory '*'
+
+# Cloud Agent 默认运行用户。须写在 docker build 的全部 RUN 之后：USER 会改变后续 RUN 的身份，构建期没有 sudo -n -E。Ubuntu 22.04 官方容器镜像不预置 ubuntu，USER 之前须 useradd。
+RUN id -u ubuntu >/dev/null 2>&1 || useradd --create-home --shell /bin/bash ubuntu
+USER ubuntu
