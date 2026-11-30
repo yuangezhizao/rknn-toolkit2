@@ -1,0 +1,606 @@
+name: RKNN-Toolkit2 CI
+
+on:
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 强制重建 CI 镜像（吸收 apt 安全更新，跳过“已存在则复用”）
+        type: boolean
+        default: false
+  schedule:
+    # 北京每月 1 日 08:00（UTC 00:00）自动强制重建 CI 镜像以吸收 apt 安全更新，并用新镜像运行 toolkit 示例、交叉编译 rknpu2 示例与文档检查
+    - cron: '0 0 1 * *'
+  push:
+    branches:
+      - dev
+    paths-ignore:
+      - '**.md'
+  pull_request:
+    branches:
+      - dev
+
+concurrency:
+  # group 含 event_name：push / schedule / workflow_dispatch / pull_request 各自独立并发组，
+  # 避免月度 schedule 重建与 push(dev) 例程构建跨事件互相取消。
+  # 只有 pull_request 取消同组旧 run（只复用镜像、不推送，取消安全）；其余事件排队等前一个跑完：
+  # build-image 先推送正式 tag、下一步才签名，在两者之间被取消会留下无 attestation 的 tag，之后 dest-lock 一直失败
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build-image:
+    name: 🐳 构建 CI 镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+      id-token: write       # actions/attest：Sigstore keyless 签名
+      attestations: write   # actions/attest：上传 attestation 到 GH API
+    outputs:
+      image: ${{ steps.build.outputs.image }}
+    steps:
+      - name: 📤 检出 .cursor/（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          # tag 取 .cursor/Dockerfile 的内容哈希，构建上下文为 .cursor；Dockerfile 不 COPY 任何文件，不必检出 1.5 GB 的文件树
+          sparse-checkout: .cursor
+
+      - name: 🔐 登录 GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: 🐳 构建/复用镜像并输出 digest
+        id: build
+        shell: bash
+        env:
+          # schedule（月度）或手动 force_rebuild 时强制重建，吸收 Dockerfile apt 包的安全更新
+          FORCE_REBUILD: ${{ github.event_name == 'schedule' || inputs.force_rebuild == true }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}   # gh attestation verify 需
+          EVENT_NAME: ${{ github.event_name }}    # 经 env 传入，避免分支名等直接插入脚本
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # 本 job 照搬 luckfox_pico_rknn_example 仓 dev 2bd2737 的同名 job（其底为 luckfox_pico_rkmpi_example 仓 dev cf2a0db 与 luckfox_pico_lvgl_example 仓 dev 11497f3）；注释中的「spec D12」「§9」指 lvgl 仓 PR #4 spec：
+          # https://github.com/yuangezhizao/luckfox_pico_lvgl_example/blob/11497f3d57d1e74eeade30a07e79a19c0f7f2369/docs/superpowers/specs/2026-09-21-lvgl-example-github-actions-ci-design.md
+          # 断言 digest 合法（sha256:<64hex>），否则 fail loud——防 jq 缺键返回字面量 null 静默下传（见 spec D12）
+          assert_digest() {  # $1=场景 $2=digest
+            [[ "$2" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "❌ ${1}: 非法 digest '${2}'（期望 sha256:<64hex>）——中止（fail loud）"; exit 1; }
+          }
+          dest_lock_or_die() {
+            # 验证 build provenance：signer 与 source 均锁定受保护的 dev 分支——feature 分支签发的 attestation 不被信任，防具写权限者从自有分支 dispatch 签恶意镜像绕过；单次验证、失败即 fail loud（不对瞬时故障重试）
+            # 保障边界见 spec D12 / §9：本验证防 registry 层投毒，不含防回滚/新鲜度、不替代 dev 分支治理
+            # 用 --format json：CI 非 TTY 下 gh「成功即静默」，唯 --format json 有输出；成功打印 jq 格式化的 verificationResult（完整解析结果：证书身份 + Rekor 时间戳 + statement，无 base64 bundle 噪音）
+            if OUT=$(gh attestation verify "oci://${IMAGE_REF}@${DIGEST}" \
+              --repo "${{ github.repository }}" \
+              --source-ref refs/heads/dev \
+              --signer-workflow "${{ github.repository }}/.github/workflows/rknn-toolkit2-ci.yml@refs/heads/dev" \
+              --bundle-from-oci --format json 2>&1); then
+              echo "✅ provenance 验证通过（signer/source=dev），复用（被验证的 digest 即下游所用）；验证详情："
+              echo "${OUT}" | jq '.[].verificationResult' 2>/dev/null || echo "${OUT}"
+            else
+              # 失败：打印 gh 报错 + 宽松复验（仅 --repo 作信任锚、不绑 signer/source）的完整 verificationResult，打印实际 signer/source 供对比
+              echo "❌ 复用镜像 build provenance 强验证（signer/source=dev）未通过——疑似复用投毒或验证服务不可用，拒绝使用并中止（fail loud）。gh 报错："
+              echo "${OUT}"
+              echo "  ↳ 宽松复验（仅 --repo 作信任锚、不绑 signer/source）该 digest attestation 的完整解析结果（对比实际 signer/source）："
+              gh attestation verify "oci://${IMAGE_REF}@${DIGEST}" --repo "${{ github.repository }}" --bundle-from-oci --format json 2>/dev/null \
+                | jq '.[].verificationResult' 2>/dev/null \
+                || echo "  （未取到 attestation：无签名，或 Sigstore/Rekor/GHCR 暂不可达）"
+              exit 1
+            fi
+          }
+          # 正式 tag 只能由 dev 构建并签名：非 dev 分支手动触发时只允许复用，强制重建与首建都在推送前拒绝。
+          # 否则 feature 分支签名的镜像会占用与 dev 相同的 Dockerfile 哈希 tag，之后 dev 与 PR 的 dest-lock 一直失败
+          require_dev() {  # $1=场景
+            [ "${GITHUB_REF}" = "refs/heads/dev" ] || { echo "❌ ${1}：正式镜像只在 dev 上构建并 attest，当前 ref 为 ${GITHUB_REF}——中止，不推送（fail loud）"; exit 1; }
+          }
+          OWNER=$(echo "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')
+          IMAGE_REF="ghcr.io/${OWNER}/rknn-toolkit2-ci"
+          TAG=$(sha256sum .cursor/Dockerfile | cut -c1-32)
+          echo "镜像标签（Dockerfile 内容 hash）= ${TAG}"
+          REBUILT=false
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            echo "pull_request：只复用 dev 签名镜像，不构建、不推送"
+            if ! INSPECT_OUT=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" 2>&1); then
+              echo "❌ 无已存在镜像；可信镜像只在 dev 上构建"
+              echo "${INSPECT_OUT}"
+              exit 1
+            fi
+            echo "✅ ${IMAGE_REF}:${TAG} 已存在——先验证 build provenance 再复用（防 GHCR 复用投毒，见 spec D12）"
+            DIGEST=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" --format '{{json .Manifest.Digest}}' | xargs) \
+              || { echo "❌ 复用: imagetools inspect 取 Manifest.Digest 失败——中止（fail loud）"; exit 1; }
+            assert_digest "复用/inspect" "${DIGEST}"
+            dest_lock_or_die
+            SOURCE="复用（provenance 验证通过）"
+          elif [ "${FORCE_REBUILD}" = "true" ]; then
+            echo "🔁 强制重建（schedule 月度 / 手动 force_rebuild）：--no-cache 重跑 apt、跳过复用"
+            require_dev "force_rebuild"
+            # 一步 build+push，digest 取自构建产物（buildx metadata 的 containerimage.digest），绝不再按 mutable tag 二次 inspect——消除 push→inspect 之间被重指 tag 的 TOCTOU（见 spec D12）
+            docker buildx build --no-cache --push -f .cursor/Dockerfile -t "${IMAGE_REF}:${TAG}" --metadata-file /tmp/bx-meta.json .cursor
+            REBUILT=true
+            SOURCE="强制重建（--no-cache）"
+            DIGEST=$(jq -er '."containerimage.digest" // empty' /tmp/bx-meta.json) \
+              || { echo "❌ force_rebuild: buildx metadata 缺 containerimage.digest——中止（fail loud）"; exit 1; }
+            assert_digest "force_rebuild" "${DIGEST}"
+          elif INSPECT_OUT=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" 2>&1); then
+            echo "✅ ${IMAGE_REF}:${TAG} 已存在——先验证 build provenance 再复用（防 GHCR 复用投毒，见 spec D12）"
+            DIGEST=$(docker buildx imagetools inspect "${IMAGE_REF}:${TAG}" --format '{{json .Manifest.Digest}}' | xargs) \
+              || { echo "❌ 复用: imagetools inspect 取 Manifest.Digest 失败——中止（fail loud）"; exit 1; }
+            assert_digest "复用/inspect" "${DIGEST}"
+            dest_lock_or_die
+            SOURCE="复用（provenance 验证通过）"
+          else
+            # inspect 非零：tag 不存在，或 registry 网络/鉴权/5xx 等故障——一律回退可信重建（重建当前 checkout 的 Dockerfile、不放行未验证镜像）；打印 inspect 输出、不静默
+            echo "⚠️ imagetools inspect 未成功（tag 不存在，或 registry/网络/鉴权故障），回退到可信重建；inspect 输出如下："
+            echo "${INSPECT_OUT}"
+            require_dev "首建"
+            echo "🔨 构建并推送 ${IMAGE_REF}:${TAG}"
+            # 同上：一步 build+push + metadata digest，消除 push→inspect 的 TOCTOU
+            docker buildx build --push -f .cursor/Dockerfile -t "${IMAGE_REF}:${TAG}" --metadata-file /tmp/bx-meta.json .cursor
+            REBUILT=true
+            SOURCE="首建（tag 不存在或 inspect 失败）"
+            DIGEST=$(jq -er '."containerimage.digest" // empty' /tmp/bx-meta.json) \
+              || { echo "❌ 首建: buildx metadata 缺 containerimage.digest——中止（fail loud）"; exit 1; }
+            assert_digest "首建" "${DIGEST}"
+          fi
+          echo "镜像 digest = ${DIGEST}"
+          {
+            echo "image=${IMAGE_REF}@${DIGEST}"
+            echo "image_name=${IMAGE_REF}"
+            echo "digest=${DIGEST}"
+            echo "rebuilt=${REBUILT}"
+          } >> "$GITHUB_OUTPUT"
+          # 写入 run 摘要页，便于从 artifact 所在 run 追溯所用的镜像；下游引用镜像时从这里取 digest（.cursor/AGENTS.md「对下游的约定」）
+          {
+            echo "### 🐳 CI 镜像"
+            echo ""
+            echo "| 项 | 值 |"
+            echo "| --- | --- |"
+            echo "| 触发事件 | \`${EVENT_NAME}\` |"
+            echo "| 分支 | \`${REF_NAME}\` |"
+            echo "| 镜像来源 | ${SOURCE} |"
+            echo "| 镜像 | \`${IMAGE_REF}@${DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 🔏 生成 build provenance attestation（仅新建镜像时；复用镜像的 provenance 已在上步验证）
+        if: steps.build.outputs.rebuilt == 'true'
+        uses: actions/attest@v4
+        with:
+          subject-name: ${{ steps.build.outputs.image_name }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
+  build-rknn-toolkit2-examples:
+    name: 🧪 RKNN-Toolkit2 示例 · rv1106
+    needs: build-image
+    # schedule（月度）也运行：toolkit 层的依赖不锁，月度无缓存重建后的依赖变化在这里暴露
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.build-image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # 镜像末尾 USER ubuntu（Cloud Agent）；Actions 要求 job 容器为超级用户（官方文档写 root）。用 --user 0（数字 uid）覆盖，不用 --user root（按 passwd 名解析）。https://docs.github.com/en/actions/reference/workflows-and-actions/dockerfile-support#user
+      options: --user 0
+    env:
+      # 与 RV1106 有关、产物在 RV1106 板上能用的示例，依次运行；能否用以 Rockchip 1.6.0 文档为准（docs/superpowers/specs/2026-11-30-rknn-toolkit2-github-actions-ci-design.md §2.1.2、§3.4）
+      RUN: |
+        onnx/yolov5
+        onnx/resnet50v2
+        tensorflow/ssd_mobilenet_v1
+        pytorch/resnet18_qat
+        caffe/mobilenet_v2
+        tflite/mobilenet_v1
+        tflite/mobilenet_v1_qat
+        functions/multi_input
+        functions/model_pruning
+        functions/multi_batch
+        functions/quantize_algorithm_mmse
+        functions/accuracy_analysis
+      # 只做量化精度分析、不导出模型的示例，逐层误差报告在 snapshot/*.txt
+      ANALYSIS_ONLY: functions/quantize_algorithm_mmse functions/accuracy_analysis
+      # 每行「示例 原因」；examples/ 下的每个示例都要恰好出现在 RUN 或 SKIP 中，rebase 到新标签后漏加的示例在运行前报错
+      SKIP: |
+        functions/dynamic_shape RV1106 的 C API 不支持切换输入形状（rknn_set_input_shapes），板上用不了
+        functions/custom_op/non-onnx_standard RV1106 不支持注册自定义算子（rknn_register_custom_ops），板上用不了
+        functions/custom_op/replace_onnx RV1106 不支持注册自定义算子（rknn_register_custom_ops），板上用不了
+        functions/gen_cpp_rknn_deploy_demo RV1106 不支持生成 C++ 部署示例（cpp_gen_cfg）；导出的模型与 caffe/mobilenet_v2 相同
+        functions/hybrid_quant RV1106 的自定义量化层不支持 float16，转换报错
+        tensorflow/inception_v3_qat RV1106 的自定义量化层不支持 float16，转换报错
+        functions/npu_device_test 要连接运行 rknn_server 的板子
+        pytorch/resnet18 要 torchvision 0.14.1，它没有 cp311 的 wheel
+        darknet/yolov3_416x416 模型无法自动获取（下载地址返回 403）
+        caffe/vgg-ssd 模型无法自动获取（要从 Google Drive 手动下载）
+        pytorch/yolov5 只有 README，没有示例脚本
+      # 三个示例在 rv1106 模拟器上的结果，空白归一化后逐行比较；依赖变化使结果改变时，确认合理后更新
+      # TOLERANCE_EXAMPLES 中的示例按 SCORE_TOL、BOX_TOL 的容差比较，其余逐字比较。yolov5 的量化结果随 runner 的 CPU 型号变化，原因未定（spec Q2）。
+      # 例如 yolov5 第 4 个 person 在本机、Intel Xeon 6975P-C、AMD EPYC 9V74 上分别为 0.341、0.334、0.328。
+      TOLERANCE_EXAMPLES: onnx/yolov5
+      SCORE_TOL: '0.02'
+      BOX_TOL: '2'
+      EXPECTED_ONNX_YOLOV5: |
+        person 0.884 [ 208, 244, 286, 506]
+        person 0.868 [ 478, 236, 559, 528]
+        person 0.825 [ 110, 238, 230, 534]
+        person 0.341 [ 79, 353, 122, 517]
+        bus 0.702 [ 92, 128, 554, 467]
+      EXPECTED_TENSORFLOW_SSD_MOBILENET_V1: |
+        car 0.766 [ 136, 125, 165, 146]
+        car 0.573 [ 0, 137, 12, 154]
+        person 0.738 [ 14, 123, 59, 215]
+        person 0.609 [ 82, 132, 91, 156]
+        person 0.537 [ 105, 117, 137, 192]
+        car 0.836 [ 147, 130, 215, 172]
+        person 0.738 [ 207, 114, 258, 220]
+        bicycle 0.644 [ 170, 159, 281, 231]
+      EXPECTED_PYTORCH_RESNET18_QAT: |
+        [812] score:0.999741 class:"space shuttle"
+        [404] score:0.000194 class:"airliner"
+        [657] score:0.000015 class:"missile"
+        [466] score:0.000008 class:"bullet train, bullet"
+        [744] score:0.000008 class:"projectile, missile"
+      # onnx/resnet50v2 与 functions/accuracy_analysis 共用的模型，test.py 见到文件已存在就不再下载
+      RESNET50V2_URL: https://s3.amazonaws.com/onnx-model-zoo/resnet/resnet50v2/resnet50v2.onnx
+      RESNET50V2_SHA256: 1e80e8a7c8eec8e8b20c440d7dd7f2f8590779c7c2859dc4514870dc463845d3
+    steps:
+      - name: 📤 检出 toolkit 示例（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: rknn-toolkit2/examples
+
+      - name: 📜 校验对下游的约定
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 路径、属主与依赖清单是下游 COPY --from 本镜像复制 toolkit 的约定（.cursor/AGENTS.md「对下游的约定」），改动它们是破坏性变更
+          bad=0
+          for p in /usr/local/bin/uv /usr/local/bin/uvx /usr/local/bin/python3.11 /opt/uv/python /opt/rknn-toolkit2/venv /opt/rknn-toolkit2/requirements.freeze.txt; do
+            if [ ! -e "${p}" ]; then echo "::error::约定的路径不存在：${p}"; bad=1; continue; fi
+            owner=$(stat -c %U "${p}"); echo "${p} 属主 ${owner}"
+            [ "${owner}" = root ] || { echo "::error::${p} 属主为 ${owner}，应为 root"; bad=1; }
+          done
+          for py in /usr/local/bin/python3.11 /opt/rknn-toolkit2/venv/bin/python; do
+            real=$(readlink -f "${py}"); echo "${py} → ${real}"
+            [[ "${real}" == /opt/uv/python/cpython-3.11.* ]] || { echo "::error::${py} 未解析到 /opt/uv/python/ 下的 3.11"; bad=1; }
+          done
+          [ "${bad}" = 0 ] || exit 1
+          test -s /opt/rknn-toolkit2/requirements.freeze.txt || { echo "::error::依赖清单为空"; exit 1; }
+          # 先存入变量：进程替换中的命令失败不会让 set -e 退出
+          frozen=$(/usr/local/bin/uv pip freeze --python /opt/rknn-toolkit2/venv)
+          diff -u /opt/rknn-toolkit2/requirements.freeze.txt <(printf '%s\n' "${frozen}") \
+            || { echo "::error::依赖清单与 venv 的 uv pip freeze 不同"; exit 1; }
+          echo "✅ 约定的路径、属主与依赖清单（$(wc -l < /opt/rknn-toolkit2/requirements.freeze.txt) 个包）均符合"
+
+      - name: 📋 核对运行与跳过清单
+        shell: bash
+        run: |
+          set -euo pipefail
+          EX=rknn-toolkit2/examples
+          # 示例即 examples/<类别>/<名称>；目录下只有子目录时（functions/custom_op）其子目录各算一个示例
+          mapfile -t all < <(cd "${EX}" && for d in */*/; do
+            d=${d%/}
+            if [ -n "$(find "${d}" -maxdepth 1 -type f -print -quit)" ]; then echo "${d}"; else for s in "${d}"/*/; do echo "${s%/}"; done; fi
+          done | LC_ALL=C sort)
+          names=$(printf '%s\n%s\n' "${RUN}" "${SKIP}" | awk 'NF { print $1 }')
+          bad=0
+          for d in "${all[@]}"; do
+            n=$(grep -cxF -- "${d}" <<<"${names}" || true)
+            [ "${n}" = 1 ] || { echo "::error::${d} 在 RUN 与 SKIP 中出现 ${n} 次，应恰好 1 次"; bad=1; }
+          done
+          for d in ${names}; do [ -d "${EX}/${d}" ] || { echo "::error::清单中的 ${d} 不存在"; bad=1; }; done
+          [ "${bad}" = 0 ] || exit 1
+          echo "✅ ${#all[@]} 个示例：运行 $(awk 'NF' <<<"${RUN}" | wc -l) 个，跳过 $(awk 'NF' <<<"${SKIP}" | wc -l) 个"
+
+      - name: 📥 下载 resnet50v2.onnx
+        shell: bash
+        run: |
+          set -euo pipefail
+          # 每次下载并核对 SHA-256；S3 不稳定时可按 luckfox-pico 仓固件 workflow 的写法（actions/cache@v6）以 SHA-256 为 key 缓存
+          curl -fsSL --retry 3 -o /tmp/resnet50v2.onnx "${RESNET50V2_URL}"
+          echo "${RESNET50V2_SHA256}  /tmp/resnet50v2.onnx" | sha256sum -c -
+
+      - name: 🧪 按 rv1106 依次运行示例
+        shell: bash
+        run: |
+          set -euo pipefail
+          PY=/opt/rknn-toolkit2/venv/bin/python
+          "${PY}" --version
+          echo "runner CPU：$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')，$(nproc) 核"
+          /usr/local/bin/uv pip list --python "${PY}" 2>/dev/null | grep -iE '^(rknn-toolkit2|numpy|setuptools|torch|tensorflow|onnx|onnxruntime|opencv-python) '
+          # 整棵复制，保留目录结构：functions/ 下几个示例以相对路径引用 ../../caffe/mobilenet_v2
+          W=/tmp/examples; rm -rf "${W}"; cp -r rknn-toolkit2/examples "${W}"
+          for d in onnx/resnet50v2 functions/accuracy_analysis; do cp /tmp/resnet50v2.onnx "${W}/${d}/"; done
+          out="${GITHUB_WORKSPACE}/rknn-toolkit2-out"; rm -rf "${out}"; mkdir -p "${out}"; : > "${out}/results.tsv"
+          norm() { sed -E '/^[[:space:]]*$/d; s/[[:space:]]+/ /g; s/^ //; s/ $//'; }
+          # 容差比较：类别、个数与顺序相同，得分差 ≤ SCORE_TOL、框坐标差 ≤ BOX_TOL
+          cat > /tmp/compare-results.py <<'PY'
+          import re, sys
+          want, got = ([l for l in open(p, encoding="utf-8").read().splitlines() if l] for p in sys.argv[1:3])
+          tol_s, tol_b = float(sys.argv[3]), int(sys.argv[4])
+          det = re.compile(r"^(.+?) (\d+\.\d+) \[ ?([\d, ]+)\]$")
+          cls = re.compile(r"^\[\s*(\d+)\] score:(\d+\.\d+) class:(.*)$")
+          def parse(line):
+              m = det.match(line)
+              if m:
+                  return m.group(1), float(m.group(2)), [int(x) for x in m.group(3).replace(" ", "").split(",")]
+              m = cls.match(line)
+              if m:
+                  return f"[{m.group(1)}] {m.group(3)}", float(m.group(2)), []
+              return line, None, []
+          bad = [] if len(want) == len(got) else [f"{len(got)} 行，应为 {len(want)} 行"]
+          for i, (w, g) in enumerate(zip(want, got), 1):
+              (wn, ws, wb), (gn, gs, gb) = parse(w), parse(g)
+              if ws is None or gs is None:
+                  if w != g:
+                      bad.append(f"第 {i} 行：{g}，应为 {w}")
+                  continue
+              if wn != gn:
+                  bad.append(f"第 {i} 行类别：{gn}，应为 {wn}")
+              if abs(ws - gs) > tol_s + 1e-9:
+                  bad.append(f"第 {i} 行得分：{gs}，应为 {ws} ± {tol_s}")
+              if len(wb) != len(gb) or any(abs(a - b) > tol_b for a, b in zip(wb, gb)):
+                  bad.append(f"第 {i} 行框：{gb}，应为 {wb} ± {tol_b}")
+          print("\n".join(bad))
+          sys.exit(1 if bad else 0)
+          PY
+          failed=(); n=0
+          while read -r ex; do
+            [ -n "${ex}" ] || continue
+            n=$((n + 1)); dir="${W}/${ex}"; reasons=(); echo "::group::${ex}"
+            # 断言至少替换 1 处：上游改写法时 sed 不报错，不断言就会静默按 RK3566 转换
+            cnt=$( (grep -ohE "target_platform=['\"]rk[0-9]+['\"]" "${dir}"/*.py || true) | wc -l)
+            if [ "${cnt}" -ge 1 ]; then
+              sed -i -E "s/target_platform=(['\"])rk[0-9]+(['\"])/target_platform=\1rv1106\2/g" "${dir}"/*.py
+            else
+              reasons+=("找不到 target_platform='rk…'")
+            fi
+            stamp=$(mktemp); s=$(date +%s); rc=0
+            if [ "${#reasons[@]}" -eq 0 ]; then
+              (cd "${dir}" && "${PY}" test.py < /dev/null) > "${dir}/run.log" 2>&1 || rc=$?
+            fi
+            t=$(( $(date +%s) - s ))
+            tail -n 60 "${dir}/run.log" 2>/dev/null || true
+            [ "${rc}" = 0 ] || reasons+=("退出码 ${rc}")
+            mapfile -t models < <(find "${dir}" -maxdepth 1 -name '*.rknn' -newer "${stamp}" -printf '%f\n' | LC_ALL=C sort)
+            if [[ " ${ANALYSIS_ONLY} " == *" ${ex} "* ]]; then
+              [ -d "${dir}/snapshot" ] || reasons+=("没有生成 snapshot/")
+            else
+              [ "${#models[@]}" -gt 0 ] || reasons+=("没有导出 .rknn")
+              for m in "${models[@]}"; do
+                grep -aq '"version":"1.6.0+81f21f4d"' "${dir}/${m}" || reasons+=("${m} 头部不是 toolkit 1.6.0+81f21f4d")
+              done
+            fi
+            var="EXPECTED_$(tr 'a-z/-' 'A-Z__' <<<"${ex}")"
+            if [ -n "${!var:-}" ]; then
+              # 类别名按 {:^12} 居中，12 个字符以上的没有前导空格；类别号按 {:>3d} 右对齐，两位数时方括号后有空格
+              (grep -aE '^[[:space:]]*[a-z].*[[:space:]][0-9]\.[0-9]{3}[[:space:]]+\[|^\[[[:space:]]*[0-9]+\] score:' "${dir}/run.log" || true) | norm > "${dir}/got.txt"
+              printf '%s\n' "${!var}" | norm > "${dir}/want.txt"
+              diff -u "${dir}/want.txt" "${dir}/got.txt" || true
+              if [[ " ${TOLERANCE_EXAMPLES} " == *" ${ex} "* ]]; then
+                python3 /tmp/compare-results.py "${dir}/want.txt" "${dir}/got.txt" "${SCORE_TOL}" "${BOX_TOL}" \
+                  || reasons+=("模拟器结果超出 ${var} 的容差（见上方 diff 与逐行说明）")
+              else
+                cmp -s "${dir}/want.txt" "${dir}/got.txt" || reasons+=("模拟器结果与 ${var} 不逐字相同（见上方 diff）")
+              fi
+            fi
+            mkdir -p "${out}/${ex}"; cp "${dir}/run.log" "${out}/${ex}/" 2>/dev/null || true
+            find "${dir}" -maxdepth 1 -newer "${stamp}" \( -name '*.rknn' -o -name 'result*' \) -exec cp {} "${out}/${ex}/" \;
+            # snapshot/ 只取逐层误差报告（*.txt）；accuracy_analysis 另有约 841 MB 的逐层原始张量（golden/、simulator/），不上传
+            # 用 find 而不是 glob：示例中途失败、snapshot/ 中没有 *.txt 时 cp 会让 set -e 中止整个循环
+            if [ -d "${dir}/snapshot" ]; then mkdir -p "${out}/${ex}/snapshot"; find "${dir}/snapshot" -maxdepth 1 -type f -name '*.txt' -exec cp {} "${out}/${ex}/snapshot/" \;; fi
+            size=$( (cd "${dir}" && [ "${#models[@]}" -gt 0 ] && du -cb "${models[@]}" | tail -1 | cut -f1) || echo "—")
+            why=""; for r in "${reasons[@]}"; do why+="${why:+；}${r}"; done
+            printf '%s\t%s\t%s\t%s\t%s\n' "${ex}" "${#reasons[@]}" "${t}" "${size}" "${why}" >> "${out}/results.tsv"
+            echo "::endgroup::"
+            echo "${ex}：${t} 秒，${#reasons[@]} 个问题"
+            if [ "${#reasons[@]}" -gt 0 ]; then echo "::error::${ex}：${why}"; failed+=("${ex}"); fi
+          done <<<"${RUN}"
+          [ "${#failed[@]}" -eq 0 ] || { echo "❌ ${#failed[@]}/${n} 个示例未通过：${failed[*]}"; exit 1; }
+          echo "✅ ${n} 个示例全部通过"
+
+      - name: 📝 生成 SUMMARY.md
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          IMAGE: ${{ needs.build-image.outputs.image }}
+        run: |
+          set -euo pipefail
+          out="${GITHUB_WORKSPACE}/rknn-toolkit2-out"; mkdir -p "${out}"; touch "${out}/results.tsv"
+          if [ -f /opt/rknn-toolkit2/requirements.freeze.txt ]; then cp /opt/rknn-toolkit2/requirements.freeze.txt "${out}/"; fi
+          {
+            echo "# RKNN-Toolkit2 示例（rv1106）"
+            echo ""
+            echo "镜像 \`${IMAGE}\`；toolkit 的依赖见 \`requirements.freeze.txt\`。模拟器结果不代表 NPU 上的精度与速度，板上行为要用物理板子验证。"
+            echo ""
+            echo "runner CPU：$(grep -m1 '^model name' /proc/cpuinfo | cut -d: -f2- | sed 's/^ //')，$(nproc) 核。yolov5 的结果随 CPU 型号变化，按容差比较。"
+            echo ""
+            echo "| 示例 | 结果 | 耗时（秒） | 模型（字节） | 说明 |"
+            echo "| --- | --- | --- | --- | --- |"
+            while IFS=$'\t' read -r ex nbad t size why; do
+              note=""
+              [[ " ${ANALYSIS_ONLY} " == *" ${ex} "* ]] && note="量化精度分析，逐层误差报告在 snapshot/*.txt"
+              [ "${ex}" = functions/multi_batch ] && note="文档未排除 RV1106，未在板上验证"
+              if [ "${nbad}" = 0 ]; then r="✅"; else r="❌"; note="${why}"; fi
+              echo "| \`${ex}\` | ${r} | ${t} | ${size} | ${note} |"
+            done < "${out}/results.tsv"
+            [ -s "${out}/results.tsv" ] || echo "| — | 未运行 | — | — | 前面的步骤失败，见日志 |"
+            echo ""
+            echo "## 跳过的示例"
+            echo ""
+            echo "| 示例 | 原因 |"
+            echo "| --- | --- |"
+            while read -r ex why; do if [ -n "${ex}" ]; then echo "| \`${ex}\` | ${why} |"; fi; done <<<"${SKIP}"
+          } > "${out}/SUMMARY.md"
+          rm -f "${out}/results.tsv"
+          cat "${out}/SUMMARY.md" >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 📦 上传模型、结果与日志
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: rknn-toolkit2_examples_rv1106
+          if-no-files-found: error
+          path: rknn-toolkit2-out/
+
+  build-rknpu2-examples:
+    name: 🛠️ rknpu2 RV1106 示例 · uClibc
+    needs: build-image
+    # schedule（月度）也编译：用同一 run 刚重建的镜像，当月即验证新镜像
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: read
+    container:
+      image: ${{ needs.build-image.outputs.image }}
+      credentials:
+        username: ${{ github.actor }}
+        password: ${{ secrets.GITHUB_TOKEN }}
+      # 同 build-rknn-toolkit2-examples：镜像末尾 USER ubuntu，Actions 要求 job 容器为超级用户
+      options: --user 0
+    env:
+      # rknpu2/examples/RV1106_RV1103/ 下的示例；新增示例时同步修改，漏加时编译前报错
+      EXAMPLES: rknn_yolov5_demo rknn_mobilenet_demo
+    steps:
+      - name: 📤 检出 RV1106 示例与 runtime（sparse）
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            rknpu2/examples/RV1106_RV1103
+            rknpu2/examples/3rdparty/stb
+            rknpu2/examples/3rdparty/fp16
+            rknpu2/runtime/Linux/librknn_api/include
+            rknpu2/runtime/Linux/librknn_api/armhf-uclibc
+
+      - name: 🧰 检出 uClibc 工具链（sparse）
+        uses: actions/checkout@v7
+        with:
+          repository: yuangezhizao/luckfox-pico
+          ref: dev
+          path: luckfox-pico
+          persist-credentials: false
+          sparse-checkout: tools/linux/toolchain
+          sparse-checkout-cone-mode: true
+
+      - name: 🛠️ 交叉编译
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "luckfox-pico SHA=$(git -C luckfox-pico rev-parse HEAD)"
+          # 上游 build-linux_RV1106.sh 在该变量为空时打印提示后以 0 退出，先确认编译器存在
+          export RK_RV1106_TOOLCHAIN="${GITHUB_WORKSPACE}/luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf"
+          test -x "${RK_RV1106_TOOLCHAIN}-gcc" || { echo "::error::找不到 ${RK_RV1106_TOOLCHAIN}-gcc"; exit 1; }
+          "${RK_RV1106_TOOLCHAIN}-gcc" --version | head -1
+          R=rknpu2/examples/RV1106_RV1103
+          mapfile -t dirs < <(find "${R}" -mindepth 1 -maxdepth 1 -type d -printf '%f\n' | LC_ALL=C sort)
+          missing=()
+          for d in "${dirs[@]}"; do [[ " ${EXAMPLES} " == *" ${d} "* ]] || missing+=("${d}"); done
+          [ "${#missing[@]}" -eq 0 ] || { echo "::error::${R}/ 下的示例未加入 EXAMPLES：${missing[*]}"; exit 1; }
+          failed=(); n=0
+          for ex in ${EXAMPLES}; do
+            n=$((n + 1)); echo "::group::${ex}"
+            # 原样运行上游脚本；CMakeLists.txt 把安装目录写死在源码树内的 install/，CI 检出是一次性的
+            if (cd "${R}/${ex}" && rm -rf build install && bash ./build-linux_RV1106.sh); then
+              echo "::endgroup::"
+            else
+              echo "::endgroup::"; echo "::error::${ex} 编译失败，日志见上方同名分组"; failed+=("${ex}")
+            fi
+          done
+          [ "${#failed[@]}" -eq 0 ] || { echo "❌ ${#failed[@]}/${n} 个示例编译失败：${failed[*]}"; exit 1; }
+          echo "✅ ${n} 个示例编译成功"
+
+      - name: ✅ 兼容性检查（uClibc）
+        shell: bash
+        run: |
+          set -euo pipefail
+          R=rknpu2/examples/RV1106_RV1103
+          err() { echo "::error file=${1}::${2}"; bad=1; }
+          # $1=文件 $2=exe|lib：lib/ 中的 .so 没有 interpreter。uClibc 不查版本上限：工具链与板上的 libc 出自同一 SDK。
+          # 不查 RPATH：上游写成构建机的绝对路径或相对当前目录的 lib，板上用 LD_LIBRARY_PATH 运行
+          check() {
+            local f=$1 kind=$2 bad=0 hdr interp needed
+            test -s "${f}" || { err "${f}" "产物不存在或为空"; return 1; }
+            hdr=$(readelf -h "${f}"); echo "${f}"; grep -E 'Class|Machine' <<<"${hdr}"
+            grep -q 'Class:.*ELF32' <<<"${hdr}" || err "${f}" "不是 ELF32"
+            grep -q 'Machine:.*ARM' <<<"${hdr}" || err "${f}" "不是 ARM"
+            if [ "${kind}" = exe ]; then
+              interp=$(readelf -l "${f}" | sed -n 's/.*\[Requesting program interpreter: \(.*\)\]/\1/p'); echo "interpreter: ${interp}"
+              [ "${interp}" = /lib/ld-uClibc.so.0 ] || err "${f}" "interpreter 为「${interp}」，应为 /lib/ld-uClibc.so.0"
+            fi
+            needed=$(readelf -d "${f}" | sed -n 's/.*(NEEDED).*\[\(.*\)\]/\1/p'); echo "NEEDED: $(tr '\n' ' ' <<<"${needed}")"
+            grep -qxF libc.so.0 <<<"${needed}" || err "${f}" "NEEDED 中没有 libc.so.0"
+            if grep -qxF libc.so.6 <<<"${needed}"; then err "${f}" "NEEDED 中有 glibc 的 libc.so.6"; fi
+            return "${bad}"
+          }
+          failed=(); n=0
+          # 每个示例一行「示例 可执行文件数 .so 数 结果」，供 run 摘要使用
+          : > rknpu2-compat.tsv
+          for ex in ${EXAMPLES}; do
+            n=$((n + 1)); dir="${R}/${ex}/install/${ex}_Linux"; ok=1; nso=0; echo "::group::${ex}"
+            mapfile -t exes < <(find "${dir}" -maxdepth 1 -type f -perm -u+x 2>/dev/null | LC_ALL=C sort)
+            [ "${#exes[@]}" -gt 0 ] || { echo "::error::${dir} 中没有可执行文件"; ok=0; }
+            for f in "${exes[@]}"; do check "${f}" exe || ok=0; done
+            for so in "${dir}"/lib/*.so; do [ -e "${so}" ] || continue; nso=$((nso + 1)); check "${so}" lib || ok=0; done
+            echo "::endgroup::"; [ "${ok}" = 1 ] || failed+=("${ex}")
+            printf '%s\t%s\t%s\t%s\n' "${ex}" "${#exes[@]}" "${nso}" "${ok}" >> rknpu2-compat.tsv
+          done
+          [ "${#failed[@]}" -eq 0 ] || { echo "❌ ${#failed[@]}/${n} 个示例未通过兼容性检查：${failed[*]}"; exit 1; }
+          echo "✅ ${n} 个示例通过兼容性检查"
+
+      - name: 🔐 收集产物并生成 SHA256 校验和
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=rknpu2-out; rm -rf "${out}"; mkdir -p "${out}"
+          for ex in ${EXAMPLES}; do cp -a "rknpu2/examples/RV1106_RV1103/${ex}/install/${ex}_Linux" "${out}/"; done
+          cd "${out}"
+          # 部署目录中有 lib/、model/ 子目录，按相对路径递归计算
+          mapfile -t files < <(find . -type f ! -name SHA256SUMS -printf '%P\n' | LC_ALL=C sort)
+          sha256sum -- "${files[@]}" > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: 📝 写入 run 摘要
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gcc="luckfox-pico/tools/linux/toolchain/arm-rockchip830-linux-uclibcgnueabihf/bin/arm-rockchip830-linux-uclibcgnueabihf-gcc"
+          sha=$(git -C luckfox-pico rev-parse --short=7 HEAD 2>/dev/null || echo "未检出")
+          ver=$("${gcc}" --version 2>/dev/null | head -1 || echo "找不到 gcc")
+          {
+            echo "# rknpu2 RV1106 示例（uClibc）"
+            echo ""
+            echo "工具链 \`yuangezhizao/luckfox-pico@${sha}\`，${ver}。只检查 ELF 与动态链接，板上行为要用物理板子验证。"
+            echo ""
+            echo "| 示例 | 可执行文件 | lib/*.so | 兼容性检查 |"
+            echo "| --- | --- | --- | --- |"
+            if [ -s rknpu2-compat.tsv ]; then
+              while IFS=$'\t' read -r ex nexe nso ok; do
+                if [ "${ok}" = 1 ]; then r="✅"; else r="❌"; fi
+                echo "| \`${ex}\` | ${nexe} | ${nso} | ${r} |"
+              done < rknpu2-compat.tsv
+            else
+              for ex in ${EXAMPLES}; do echo "| \`${ex}\` | — | — | 未运行（编译失败，见日志） |"; done
+            fi
+            if [ -s rknpu2-out/SHA256SUMS ]; then
+              echo ""
+              echo "artifact \`rknpu2_RV1106_RV1103_examples_uclibc_on-ubuntu-24.04\`：$(wc -l < rknpu2-out/SHA256SUMS) 个文件，校验和见其中的 \`SHA256SUMS\`。"
+            fi
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      - name: 📦 上传产物
+        uses: actions/upload-artifact@v7
+        with:
+          name: rknpu2_RV1106_RV1103_examples_uclibc_on-ubuntu-24.04
+          if-no-files-found: error
+          path: rknpu2-out/
