@@ -94,6 +94,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # │   /opt/uv/python/                   uv 管理的 CPython 3.11（带 EXTERNALLY-MANAGED，不能直接 pip 安装，spec Q13）。
 # │   /usr/local/bin/python3.11         指向上一行的系统级解释器（UV_PYTHON_BIN_DIR；默认会写到 root 的 ~/.local/bin，spec Q11），不带 toolkit。
 # │   /opt/rknn-toolkit2/venv/          toolkit 与全部依赖，入口 bin/python；不进 PATH，系统 python3 不变（spec Q10）。
+# │   /opt/rknn-toolkit2/requirements.freeze.txt  venv 的 uv pip freeze，供对比不同镜像的依赖变化。
+# │ 以上路径、属主与依赖清单是下游从本仓 CI 镜像 COPY --from 复制 toolkit 的约定，改动前读 .cursor/AGENTS.md「对下游的约定」（docs/superpowers/specs/2026-11-30-rknn-toolkit2-github-actions-ci-design.md §3.11）。
 # │ 以 root 安装、放在 USER ubuntu 之前，属主 root、对 ubuntu 只读，加包用 sudo -n（spec Q12）。UV_* 只写在本 RUN 中、不用 ENV：Agent 以 ubuntu 运行 uv 时仍用自己的 ~/.local。
 # │ 依赖只约束两项（spec Q7、§2.4.1），其余按 whl 的 Requires-Dist 从 PyPI 解析：
 # │   numpy<=1.26.4    onnxruntime 1.16.0、torch 1.13.1 按 NumPy 1.x 编译，NumPy 2 下 build() 段错误；写法同 Rockchip 自 2.2.0 起的 requirements。
@@ -116,7 +118,8 @@ RUN set -eu \
     && echo "f1542483bcb53e99e5bc91d58229b4576046cf3e213522763ad81ef5e202d3d6  /tmp/${whl}" | sha256sum -c - \
     && uv pip install --python /opt/rknn-toolkit2/venv --no-build "/tmp/${whl}" 'numpy<=1.26.4' 'setuptools<82' \
     && rm -f "/tmp/${whl}" \
-    && uv pip check --python /opt/rknn-toolkit2/venv
+    && uv pip check --python /opt/rknn-toolkit2/venv \
+    && uv pip freeze --python /opt/rknn-toolkit2/venv > /opt/rknn-toolkit2/requirements.freeze.txt
 
 # Tailscale 使用官方 Ubuntu 24.04 Noble stable apt 仓库，不锁定版本；节点认证只在 Agent Run 的 start 阶段进行。本层与上方 apt RUN 一样带 --no-install-recommends。
 RUN install -d -m 0755 /usr/share/keyrings \
