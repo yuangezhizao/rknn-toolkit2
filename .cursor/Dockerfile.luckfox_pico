@@ -38,10 +38,10 @@ ARG DEBIAN_FRONTEND=noninteractive
 # └──────────────────────────────────────────────────────────────────────────────
 
 # apt 取舍只看当前 FROM digest 的 dpkg：不在 FROM 则显式安装，已在 FROM 则不写。该官方镜像没有公布与 digest 绑定的包清单。2026-11-27 对该 digest 执行 docker run --rm --entrypoint dpkg-query luckfoxtech/luckfox_pico:1.0@sha256:915d44588085826cbeda4b969dbbe7d5e54bf779ba36cda3c5072ee9533e0417 -W（amd64，366 个包）：git / cmake / ca-certificates / pkg-config / vim / file / rsync / unzip / wget / xz-utils / openssh-client / openssl 与 gcc / g++ / make 已在 FROM，不写；下列包不在。
-# 下方 apt 包分组与 luckfox_pico_rknn_example、luckfox_pico_rkmpi_example、luckfox_pico_lvgl_example 仓的同名文件相同（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md Q8）：先构建依赖（基础工具、平台引导、ARM 交叉工具链、构建系统，本仓暂不安装、以注释保留的 native 验证、32 位运行、preview 工具三组，以及文档检查），再本仓新增的 toolkit 运行库，最后 A / B / C 类；每组前一行组名注释，组内按字母序。被注释的包行由引入相应用途的 PR 取消注释。
+# 下方 apt 包分组与 luckfox_pico_rknn_example、luckfox_pico_rkmpi_example、luckfox_pico_lvgl_example 仓的同名文件相同（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md Q8；ARM 交叉工具链改为注释，见 docs/superpowers/specs/2026-11-30-rknn-toolkit2-github-actions-ci-design.md Q6）：先构建依赖（基础工具、平台引导、构建系统，本仓暂不安装、以注释保留的 ARM 交叉工具链、native 验证、32 位运行、preview 工具四组，以及文档检查），再本仓新增的 toolkit 运行库，最后 A / B / C 类；每组前一行组名注释，组内按字母序。被注释的包行由引入相应用途的 PR 取消注释。
 # - 基础工具    : sudo（容器内提权）。git 已在 FROM，本文件末尾的 git config 即依赖它；ca-certificates 已在 FROM，供运行期 https（git clone / curl / gh）。
 # - 平台引导    : curl —— Cursor 安装 exec-daemon 时用它从 S3 拉取 tar.gz，且该步早于平台按 Aptfile 补装 curl；本官方镜像（Ubuntu 22.04.3）实测不含 curl，不补装则环境启动会以 `curl: command not found` / exit 127 失败。curl 还被下一层拉 Tailscale 密钥使用。
-# - ARM 交叉工具链: gcc-arm-linux-gnueabihf、g++-arm-linux-gnueabihf（glibc；官方镜像未预装、必补；供下一个 PR 交叉编译 rknpu2/ 的示例，docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md Q3、Q8）。
+# - ARM 交叉工具链: 本仓暂不安装 gcc-arm-linux-gnueabihf、g++-arm-linux-gnueabihf（glibc，官方镜像未预装）。rknpu2/ 的 RV1106 示例只能链接 uClibc 版 librknnmrt（1.6.0 没有 RV1106 的 glibc 版），要用 luckfox-pico SDK 的 uClibc 工具链，这两个 glibc 工具链编不出能在板上运行的程序；为 Luckfox 的 Ubuntu 固件编 glibc 版程序的 PR 再取消注释（docs/superpowers/specs/2026-11-30-rknn-toolkit2-github-actions-ci-design.md §2.1.1、Q6）。
 # - 构建系统    : build-essential（实测元包未装，但其依赖中只差 dpkg-dev —— gcc/g++/make/libc6-dev/binutils 本就齐全；装元包只为补齐这一项并与自建版口径一致）。cmake 已在 FROM（3.22.1）。
 # - native 验证 : 本仓暂不安装。lvgl 仓用于 native 渲染验证（libcjson-dev、libdrm-dev、libsdl2-dev、pkg-config）；本仓没有 native 构建。
 # - 32 位运行 : 本仓暂不安装 qemu-user。rknpu2/ 示例的产物要打开板上 NPU，qemu 至多做加载冒烟；x86 上的推理用 toolkit 的模拟器即可（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md §2.6）。由引入该冒烟的 PR 评估并取消注释。
@@ -58,8 +58,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       sudo \
       # 平台引导
       curl \
-      # ARM 交叉工具链
-      g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf \
+      # ARM 交叉工具链（本仓暂不安装，原因见上方说明）
+      # g++-arm-linux-gnueabihf gcc-arm-linux-gnueabihf \
       # 构建系统
       build-essential \
       # native 验证（本仓暂不安装，原因见上方说明）
