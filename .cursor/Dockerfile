@@ -50,7 +50,7 @@ ENV TZ=Asia/Shanghai
 # - native 验证 : 本仓暂不安装。lvgl 仓用于 native 渲染验证（libcjson-dev、libdrm-dev、libsdl2-dev、pkg-config）；本仓没有 native 构建。
 # - 32 位运行 : 本仓暂不安装 qemu-user。rknpu2/ 示例的产物要打开板上 NPU，qemu 至多做加载冒烟；x86 上的推理用 toolkit 的模拟器即可（docs/superpowers/specs/2026-11-29-rknn-toolkit2-cloudagent-env-design.md §2.6）。由引入该冒烟的 PR 评估并取消注释。
 # - preview 工具: 本仓暂不安装 imagemagick、xdotool、xvfb。lvgl 仓用于 GUI 截图、取色与点击；本仓没有桌面 GUI。xdotool 在 Cloud Agent 中仍由平台 Aptfile 安装。
-# - 文档检查  : python3-markdown-it（spec 与 plan 的检查脚本 check-headings.py 依赖 markdown-it-py，见 docs/superpowers/AGENTS.md；本仓的脚本随 CI PR 入库）。不在 FROM，FROM 也没有 python3，由本包的依赖装上 3.12，即系统 python3，与 toolkit 的 3.11 互不影响；noble 中为 3.0.0。
+# - 文档检查  : python3-markdown-it（tests/tools/docs/check-headings.py 依赖 markdown-it-py，见 docs/superpowers/AGENTS.md；CI 的 doc-check job 在本镜像中运行它与 check-samples.sh）。不在 FROM，FROM 也没有 python3，由本包的依赖装上 3.12，即系统 python3，与 toolkit 的 3.11 互不影响；noble 中为 3.0.0。
 # - toolkit 运行库: libgl1、libglib2.0-0t64。toolkit 依赖的 opencv-python 要加载 libGL.so.1 与 libgthread-2.0.so.0，FROM 都没有；缺少时转换报 ImportError（2026-11-29 实测，spec §2.4）。
 # - A 类 iproute2 / jq：`ss` 与 JSON 摘要供 .cursor/start.sh 使用；FROM 没有。procps 已在 FROM，不重复。
 # - B 类 tcpdump / htop / neofetch：抓包与排查 CLI。neofetch 在 universe；本 RUN 带 --no-install-recommends，避免拉上 neofetch 推荐的 chafa、w3m-img 等包。

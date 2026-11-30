@@ -11,7 +11,7 @@
 
 ## 项目
 
-- 本仓是 `airockchip/rknn-toolkit2` 的 fork，用作 `yuangezhizao/luckfox_pico_rknn_example` 的模型转换环境。`master` 只同步上游、不提交；默认分支 `dev` 固定在上游标签 `v1.6.0`，只新增文件（`.cursor/`、`docs/`、`AGENTS.md`），**不改上游的源码、whl、文档与示例**，以后可以整体 rebase 到新标签。
+- 本仓是 `airockchip/rknn-toolkit2` 的 fork，用作 `yuangezhizao/luckfox_pico_rknn_example` 的模型转换环境。`master` 只同步上游、不提交；默认分支 `dev` 固定在上游标签 `v1.6.0`，只新增文件（`.cursor/`、`.github/`、`docs/`、`tests/`、`AGENTS.md`），**不改上游的源码、whl、文档与示例**，以后可以整体 rebase 到新标签。
 - 只能用 RKNN-Toolkit2 **1.6.0**：Luckfox Pico（RV1103 / RV1106）固件的 `librknnmrt` 是 1.6.0，2.x 转出的模型板上报 `incompatible model version`。PyPI 只有 2.x，**不要 `pip install rknn-toolkit2`**。
 - 上游内容：`rknn-toolkit2/` 是 PC 端 x86_64 的 whl（cp36–cp311）、`requirements_cp3x-1.6.0.txt` 与示例；`rknn_toolkit_lite2/` 是 RK35xx 板上用的 aarch64 包，与 Luckfox 无关；`rknpu2/` 是板端 runtime 与 C 示例（RV1106 的在 `rknpu2/examples/RV1106_RV1103/`）；`doc/` 是 1.6.0 的 PDF。
 - `.git` 约 4.4 GB（各版本的 whl 与模型），作者要求完整克隆，不用浅克隆。
@@ -25,8 +25,9 @@
 
 ## 测试与检查
 
-- 本仓暂无测试与 CI。新增或修改 shell 脚本先在本地跑 `shellcheck -x -P SCRIPTDIR <脚本>`，要求 0 条（含 style 级）。
-- 改了 spec 或 plan 按 [`docs/superpowers/AGENTS.md`](docs/superpowers/AGENTS.md)「检查」一条检查；改了 Dockerfile 按 [`.cursor/AGENTS.md`](.cursor/AGENTS.md) 验证两份镜像。plan 另有要求时以 plan 为准。
+- 本仓暂无测试。新增或修改 shell 脚本先在本地跑 `shellcheck -x -P SCRIPTDIR <脚本>`，CI 要求 0 条（含 style 级）。
+- 改了 spec 或 plan 跑 `python3 tests/tools/docs/check-headings.py`（CI 同样检查）；改了 Dockerfile 按 [`.cursor/AGENTS.md`](.cursor/AGENTS.md) 验证两份镜像。plan 另有要求时以 plan 为准。
+- 主 CI 在指向 `dev` 的 PR 每次推送、`dev` 上不只改 `.md` 的推送、每月定时与手动触发时运行，改了根 `AGENTS.md` 时另有体积检查；同一 PR 的新推送会取消正在运行的 CI，只改文档的修订尽量攒到一起推送。修改 `.cursor/Dockerfile` 的 PR 在合并前 `build-image` 必然失败、容器 job 被跳过。
 - 提交前用 `git diff --stat dev --diff-filter=MDR` 确认没有改动上游文件。
 
 ## 提交约定
@@ -44,6 +45,7 @@
 | 要做的事 | 先读 |
 |---|---|
 | 改 Cloud Agent 环境：`.cursor/` 下的 Dockerfile、`install.sh`、`start.sh`、`environment.json` | [`.cursor/AGENTS.md`](.cursor/AGENTS.md) |
+| 改 workflow、排查 CI 失败 | [`.github/AGENTS.md`](.github/AGENTS.md) |
 | 写或改 `docs/superpowers/` 下的 spec、plan | [`docs/superpowers/AGENTS.md`](docs/superpowers/AGENTS.md) |
 | 了解 toolkit 的 API、量化与算子支持 | `doc/` 下 1.6.0 的 PDF 与 `doc/RKNN-Toolkit2_OP_Support-1.6.0.md` |
 | 新增给 agent 的约定 | 本文件只写几乎每个任务都用得到、读代码推不出来的内容，其余写进对应目录的 `AGENTS.md`（[放置原则](https://github.com/yuangezhizao/luckfox_pico_lvgl_example/blob/dev/docs/superpowers/specs/2026-11-01-lvgl-example-agents-md-slim-design.md) §3.1）；本文件不超过 8 KiB |
