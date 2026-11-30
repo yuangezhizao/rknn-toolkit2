@@ -35,7 +35,7 @@
 - 标题按 [cz-conventional-emoji v1.1.8](https://github.com/gaoac/cz-conventional-emoji/blob/v1.1.8/engine.js#L21) 的格式 `<type>(<scope>): <emoji> <描述>`：先选与改动相符的 gitmoji，type 由 emoji 决定（取该文件的 `GITMOJI_TYPE_MAP`，未列出的取 gitmoji 名称），如 ✨ `feat`、🐛 `fix`、📝 `docs`、✅ `test`、👷 `ci`、🔧 `chore`、🔨 `hammer`、💡 `comments`；scope 必填，取改动所在的模块，常用的见 `git log`；描述用一句动宾短语，不加句号。
 - 一个提交只做一件事，一句话说不清就拆开。
 - 正文写 diff 看不出的内容：要解决的问题与根因、为什么选这个做法（必要时写被否决的替代）、副作用与合并后须知；不复述改了哪些文件，不写过程；简单改动可以不写正文。
-- 正文写成「- 」开头的要点，每条一行，不硬折行，这与 Git 按 72 列折行的惯例不同。
+- 正文写成「- 」开头的要点，每条只讲一件事。
 - 本仓是 fork，提交、PR 正文与评论中的 PR 或 issue 写完整链接或 `owner/repo#N`，不写裸 `#N`：GitHub 会把它解析到本 fork 或上游。
 - 关联的 spec 写成文末脚注 `Refs: docs/superpowers/specs/<文件>.md §X`，它不能代替正文中的原因。
 - spec 与 plan 放在 PR 的最后一个提交。
