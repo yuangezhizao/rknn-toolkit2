@@ -93,17 +93,17 @@
   - Codex Security Review 的第 1 条 P2：按作者决定锁定 uv（§6 第 8 条），已在评论线程回复并标记解决。
   - 第 2 条 P2（锁定全部 Python 依赖）：作者维持 spec Q7 的不锁，另加 `--no-build` 只装 wheel（§6 第 9 条），已回复说明，线程保留未解决。
 
-### Task 8：作者在 Cursor 中执行 V5、V6（下一个 PR 开发时）
+### Task 8：作者在 Cursor 中执行 V5、V6（下一个 PR 开发时） ✅
 
 合并后，作者在 Cursor 中为本 fork 首次启动 Cloud Agent（合并前不要启动，spec §6）：
 
-- [ ] saved environment 的 **environment.json location** 指向本仓 `.cursor/environment.json`。
-- [ ] V5：首个 Build `SUCCEEDED`，`install.sh` exit 0；记录 Build 耗时（含 4.4 GB 的完整克隆与 2.9 GB 的 toolkit 层）。
-- [ ] V6：
+- [x] saved environment 的 **environment.json location** 指向本仓 `.cursor/environment.json`。
+- [x] V5：首个 Build `SUCCEEDED`，`install.sh` exit 0；记录 Build 耗时（含 4.4 GB 的完整克隆与 2.9 GB 的 toolkit 层）。
+- [x] V6：
   - `whoami` 为 `ubuntu`；主机名 `cursor-agent-for-rknn-toolkit2-<bcId 前 8 位>`；tailnet SSH 成功、`root` 被拒。
   - `/opt/rknn-toolkit2/venv/bin/python` 可直接转换模型：先 `git clone --depth 1 -b dev https://github.com/yuangezhizao/luckfox_pico_rknn_example.git /tmp/ex`，再运行附录 A.2 中 `bash -euo pipefail -c '…'` 引号内的命令。
   - 运行时 `/src` 换成仓库根目录的绝对路径（命令中途会 `cd /tmp/c/convert`，不要用 `.` 或 `$PWD`），`/ex` 换成 `/tmp/ex`。
-- [ ] 结果记入下一个 PR 的 spec 或 plan。
+- [x] 结果记入下一个 PR 的 spec：GitHub Actions CI spec [`2026-11-30-rknn-toolkit2-github-actions-ci-design.md`](../specs/2026-11-30-rknn-toolkit2-github-actions-ci-design.md) §2.5。
 
 ## 5. 验证证据
 

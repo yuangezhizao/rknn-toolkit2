@@ -1,7 +1,7 @@
 # RKNN-Toolkit2 — Cloud Agent 环境设计规格
 
 - **日期**：2026-11-29
-- **状态**：已落地；V1–V4 本机验证通过，合并前审查与复审无遗留问题；V5、V6 待作者在下一个 PR 的 Cloud Agent 中核对。验证证据与审查记录见 plan。
+- **状态**：已落地；V1–V4 本机验证通过，合并前审查与复审无遗留问题；V5、V6 已在下一个 PR 的 Cloud Agent 中核对通过（GitHub Actions CI spec [`2026-11-30-rknn-toolkit2-github-actions-ci-design.md`](2026-11-30-rknn-toolkit2-github-actions-ci-design.md) §2.5）。验证证据与审查记录见 plan。
 - **分支**：`pi/cloudagent-env`，起点 `dev` `b25dada`（即上游标签 `v1.6.0`），PR [#1](https://github.com/yuangezhizao/rknn-toolkit2/pull/1)
 - **范围来源**：作者要求为本 fork 补充 Cursor Cloud Agent 运行所需的文件。参考：
   - luckfox_pico_lvgl_example（下称 lvgl 仓）PR [#1](https://github.com/yuangezhizao/luckfox_pico_lvgl_example/pull/1)–[#3](https://github.com/yuangezhizao/luckfox_pico_lvgl_example/pull/3)、[#9](https://github.com/yuangezhizao/luckfox_pico_lvgl_example/pull/9)；
@@ -368,7 +368,7 @@ flowchart LR
   P1 -.-> P4["rknn 例程仓：AGENTS.md、README<br/>指向本仓的转换环境"]
 ```
 
-- V5、V6：作者在 Cursor 中开发下一个 PR 时核对。
+- V5、V6：已在下一个 PR 的 Cloud Agent 中核对通过（GitHub Actions CI spec §2.5）。
 - 依赖的固定（Q7）：需要时按 Dockerfile 注释加 `--exclude-newer`，或改用带哈希的锁文件（下一个 PR 的 CI 镜像标签要把它计入哈希）；届时回到 Codex Security Review 的第二条线程标记解决。
 - rknn 例程仓：
   - `scripts/luckfox_onnx_to_rknn/AGENTS.md` 指向本仓。
@@ -490,6 +490,7 @@ flowchart LR
   - C：交叉工具链先注释，下一个 PR 再启用。
 - **推荐**：A。非注释行与另外三个仓一致；下一个 PR 的交叉编译不必改 Dockerfile。
 - **答**：按推荐；`Dockerfile.luckfox_pico` 是 Ubuntu 22.04，要实测其中如何装 Python（§2.10，Q9）。
+- **后续**：「下一个 PR 的交叉编译不必改 Dockerfile」只对 CMake 与 make 成立。`rknpu2` 的 RV1106 示例只能链接 uClibc 版 `librknnmrt`，要用 luckfox-pico SDK 的 uClibc 工具链，保留的 ARM 交叉工具链（glibc）在本仓用不上；GitHub Actions CI PR 中两份 Dockerfile 把它注释掉（该 spec §2.1.1、Q6）。
 
 **Q9. `Dockerfile.luckfox_pico` 中的 Python**
 
